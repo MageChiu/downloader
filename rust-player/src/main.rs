@@ -1,5 +1,15 @@
 use dioxus::desktop::{Config, WindowBuilder};
 use dioxus::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::time::{interval, Duration};
+
+mod http_streamer;
+mod streamer;
+mod torrent;
+use http_streamer::HttpStreamer;
+use streamer::StreamerManager;
+use torrent::TorrentStreamer;
 
 const GLOBAL_STYLES: &str = r#"
 ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -22,6 +32,16 @@ button:not(:disabled):active { transform: translateY(0); }
 .fade-in { animation: fade-in 0.4s ease-out; }
 "#;
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    let exp = (bytes as f64).log(1024.0).min(UNITS.len() as f64 - 1.0) as usize;
+    let value = bytes as f64 / 1024_f64.powi(exp as i32);
+    format!("{:.2} {}", value, UNITS[exp])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct AppState {
     magnet_link: Signal<String>,
@@ -34,9 +54,14 @@ struct AppState {
     download_speed: Signal<f32>,
     downloaded_size: Signal<String>,
     total_size: Signal<String>,
+    torrent_id: Signal<Option<usize>>,
+    peers_count: Signal<usize>,
 }
 
 fn main() {
+    // 初始化 tracing
+    tracing_subscriber::fmt::init();
+
     let config = Config::new()
         .with_window(
             WindowBuilder::new()
@@ -51,6 +76,10 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+    let mut streamer = use_signal(|| Option::<Arc<StreamerManager>>::None);
+    let mut streamer_initialized = use_signal(|| false);
+
+    // 初始化状态
     let state = AppState {
         magnet_link: use_signal(|| String::new()),
         download_path: use_signal(|| {
@@ -64,9 +93,47 @@ fn App() -> Element {
         is_video_ready: use_signal(|| false),
         video_src: use_signal(|| String::new()),
         download_speed: use_signal(|| 0.0),
-        downloaded_size: use_signal(|| String::from("0 MB")),
-        total_size: use_signal(|| String::from("0 MB")),
+        downloaded_size: use_signal(|| String::from("0 B")),
+        total_size: use_signal(|| String::from("0 B")),
+        torrent_id: use_signal(|| None),
+        peers_count: use_signal(|| 0),
     };
+
+    // 初始化 StreamerManager 和 TorrentStreamer
+    use_effect(move || {
+        if *streamer_initialized.read() {
+            return;
+        }
+
+        let download_path = state.download_path.read().clone();
+        spawn(async move {
+            let mut manager = StreamerManager::new();
+
+            match TorrentStreamer::new(PathBuf::from(&download_path)).await {
+                Ok(ts) => {
+                    manager.register_backend(ts);
+                    tracing::info!("TorrentStreamer registered");
+                }
+                Err(e) => {
+                    tracing::error!("TorrentStreamer 初始化失败: {}", e);
+                }
+            }
+
+            match HttpStreamer::new(PathBuf::from(&download_path)).await {
+                Ok(hs) => {
+                    manager.register_backend(hs);
+                    tracing::info!("HttpStreamer registered");
+                }
+                Err(e) => {
+                    tracing::error!("HttpStreamer 初始化失败: {}", e);
+                }
+            }
+
+            streamer.set(Some(Arc::new(manager)));
+            streamer_initialized.set(true);
+            tracing::info!("StreamerManager 初始化完成");
+        });
+    });
 
     rsx! {
         div {
@@ -95,7 +162,7 @@ fn App() -> Element {
                     overflow-x: hidden;
                 "#,
 
-                ControlPanel { state }
+                ControlPanel { state, streamer }
                 StatusBar { state }
                 VideoPlayer { state }
             }
@@ -162,13 +229,19 @@ fn Header() -> Element {
 }
 
 #[component]
-fn ControlPanel(state: AppState) -> Element {
+fn ControlPanel(state: AppState, streamer: Signal<Option<Arc<StreamerManager>>>) -> Element {
     let mut magnet_link = state.magnet_link;
     let mut download_path = state.download_path;
     let mut is_downloading = state.is_downloading;
     let mut status_message = state.status_message;
     let mut download_progress = state.download_progress;
     let mut download_speed = state.download_speed;
+    let mut downloaded_size = state.downloaded_size;
+    let mut total_size = state.total_size;
+    let mut torrent_id = state.torrent_id;
+    let mut peers_count = state.peers_count;
+    let mut is_video_ready = state.is_video_ready;
+    let mut video_src = state.video_src;
 
     let choose_directory = move |_| {
         spawn(async move {
@@ -182,21 +255,88 @@ fn ControlPanel(state: AppState) -> Element {
         });
     };
 
-    let start_download = move |_| {
-        let link = magnet_link.read().trim().to_string();
-        if link.is_empty() {
-            status_message.set("❌ 请输入有效的磁力链接".to_string());
-            return;
-        }
-        if !link.starts_with("magnet:?") {
-            status_message.set("❌ 磁力链接格式不正确，应以 magnet:? 开头".to_string());
-            return;
-        }
+    let start_download = {
+        let streamer = streamer.clone();
+        move |_| {
+            let link = magnet_link.read().trim().to_string();
+            if link.is_empty() {
+                status_message.set("❌ 请输入有效的链接".to_string());
+                return;
+            }
 
-        is_downloading.set(true);
-        status_message.set("🚀 正在初始化下载...".to_string());
-        download_progress.set(0.0);
-        download_speed.set(0.0);
+            let Some(streamer) = streamer.read().clone() else {
+                status_message.set("❌ 流媒体服务未初始化，请稍后重试".to_string());
+                return;
+            };
+
+            is_downloading.set(true);
+            status_message.set("🚀 正在初始化下载...".to_string());
+            download_progress.set(0.0);
+            download_speed.set(0.0);
+
+            spawn(async move {
+                match streamer.add_task(&link).await {
+                    Ok(id) => {
+                        torrent_id.set(Some(id));
+                        status_message.set("⬇️ 开始处理...".to_string());
+                        tracing::info!("任务添加成功, Global ID: {}", id);
+
+                        spawn(async move {
+                            let mut ticker = interval(Duration::from_secs(1));
+                            loop {
+                                ticker.tick().await;
+
+                                if !*is_downloading.read() {
+                                    break;
+                                }
+
+                                if let Some(id) = *torrent_id.read() {
+                                    let stats = streamer.get_stats(id).await;
+
+                                    download_progress.set(stats.progress_percent);
+                                    download_speed.set((stats.download_speed / 1024.0 / 1024.0) as f32);
+                                    downloaded_size.set(format_bytes(stats.downloaded_bytes));
+                                    total_size.set(format_bytes(stats.total_bytes));
+                                    peers_count.set(stats.peers_count);
+
+                                     if stats.is_finished {
+                                         status_message.set("✅ 处理完成".to_string());
+                                         is_downloading.set(false);
+                                         tracing::info!("任务状态已变更为 finished (Global ID: {})", id);
+
+                                         if let Ok(video_file) = streamer.get_main_video_file(id).await {
+                                             if let Ok(stream_url) = streamer.get_stream_url(id, video_file.index).await {
+                                                 is_video_ready.set(true);
+                                                 video_src.set(stream_url);
+                                                 status_message.set(format!("🎬 准备播放: {}", video_file.name));
+                                             } else {
+                                                 tracing::error!("无法获取播放流 URL");
+                                             }
+                                         } else {
+                                             tracing::warn!("未能找到主视频文件");
+                                         }
+                                         break;
+                                    } else if stats.error.is_some() {
+                                        status_message.set(format!("❌ 错误: {}", stats.error.as_ref().unwrap()));
+                                        is_downloading.set(false);
+                                        tracing::error!("轮询获取到任务错误: {:?}", stats.error);
+                                        break;
+                                    } else {
+                                        let msg = format!("⬇️ 正在处理... {} peers", stats.peers_count);
+                                        status_message.set(msg);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        status_message.set(format!("❌ 任务添加失败: {}", e));
+                        is_downloading.set(false);
+                        tracing::error!("添加任务失败: {}", e);
+                    }
+                }
+            });
+        }
     };
 
     let stop_download = move |_| {
@@ -248,11 +388,11 @@ fn ControlPanel(state: AppState) -> Element {
                         gap: 6px;
                     "#,
                     span { "🔗" }
-                    "磁力链接"
+                    "下载链接"
                 }
                 input {
                     r#type: "text",
-                    placeholder: "magnet:?xt=urn:btih:...",
+                    placeholder: "支持 magnet:? / http:// 等链接",
                     value: "{magnet_link}",
                     disabled: *is_downloading.read(),
                     oninput: move |e| magnet_link.set(e.value().clone()),
@@ -271,7 +411,7 @@ fn ControlPanel(state: AppState) -> Element {
                 }
                 p {
                     style: "margin: 8px 0 0 0; font-size: 12px; color: #718096;",
-                    "支持标准磁力链接格式 magnet:?xt=urn:btih:..."
+                    "支持磁力链接 magnet:? 以及未来支持的其它协议..."
                 }
             }
 
@@ -396,6 +536,7 @@ fn StatusBar(state: AppState) -> Element {
     let download_speed = state.download_speed;
     let downloaded_size = state.downloaded_size;
     let total_size = state.total_size;
+    let peers_count = state.peers_count;
 
     let show_progress = *is_downloading.read() || *download_progress.read() > 0.0;
 
@@ -422,6 +563,13 @@ fn StatusBar(state: AppState) -> Element {
 
                 div {
                     style: "display: flex; align-items: center; gap: 16px;",
+
+                    if *is_downloading.read() && *peers_count.read() > 0 {
+                        span {
+                            style: "color: #a0aec0; font-size: 13px;",
+                            "👥 {peers_count} peers"
+                        }
+                    }
 
                     if *is_downloading.read() && *download_speed.read() > 0.0 {
                         span {
@@ -557,7 +705,7 @@ fn VideoPlayer(state: AppState) -> Element {
 
                     p {
                         style: "margin: 0; font-size: 13px; color: #718096;",
-                        "输入磁力链接后，点击开始下载并播放"
+                        "输入链接后，点击开始下载并播放"
                     }
 
                     div {
