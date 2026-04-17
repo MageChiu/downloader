@@ -1,0 +1,16 @@
+[package]
+name = "rust-player"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.102"
+dirs = "6.0"
+dioxus = { version = "0.7.5", features = ["desktop"] }
+librqbit = "8.1.1"
+rfd = "0.17.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.52.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
